@@ -9,11 +9,18 @@
 //! | package | `/mod/...` | the package's `mod/` folder — or only the module's, if it came loose | read |
 //! | writable | `/mod/...` | the save store, shared by every game | read and write |
 //! | writable | the rest of `/` | the device, shared by every game | read and write |
+//! | drive | `/<name>/...` | a mounted removable drive (`card0`..`card3`), when one is mounted there | read, and write when the drive is writable |
 //!
 //! Reading looks first in the writable layer and then in the package; writing always goes to the
 //! writable one. That is what the console has: the installed package underneath and, on top of
 //! it, what the games wrote. Nothing a game asks for reaches another package, the ROM library or
 //! the rest of the machine — and its own package cannot be modified or deleted.
+//!
+//! A mounted drive sits **before** the device layer, at the top of the device's file system: the
+//! console exposes the SD card slots as `fs:/card0/`..`fs:/card3/`, and a game that keeps its big
+//! files there asks for them by that path. Without a drive mounted, `fs:/card0/` is just another
+//! folder of the device (`aparelho/card0/`), as it always was; mounting one replaces that folder
+//! with the host directory chosen by the player, without touching the guest path.
 //!
 //! Path forms that appear in the games and in the SDK:
 //!
@@ -25,6 +32,7 @@
 //! fs:/shared/x         area shared between applications
 //! fs:/zeeboiddata/x    **the device's file system**, shared by all
 //! fs:/mod/<dir>/x      the directory of a module by absolute path
+//! fs:/card0/games/x    a mounted removable drive (`card0`), or the device folder without one
 //! ```
 //!
 //! # `fs:/` belongs to the device, not the game
@@ -105,6 +113,20 @@ pub struct OpenTarget {
 /// empty slashes.
 type Virtual = Vec<String>;
 
+/// A removable drive mounted at the top of the device's file system.
+///
+/// `name` is what the guest sees: `card0` is read as `fs:/card0/...`, the way the console names
+/// its SD card slots. The drive is a host folder, and its files are the ones the guest finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drive {
+    /// Guest name, without slashes (`card0`).
+    pub name: String,
+    /// Host folder backing the drive.
+    pub root: PathBuf,
+    /// Whether the guest may create, write and delete inside the drive.
+    pub writable: bool,
+}
+
 #[derive(Debug)]
 pub struct Vfs {
     /// The module's directory on the host: extracted package or folder of the loose `.mod`.
@@ -123,6 +145,8 @@ pub struct Vfs {
     saves: Option<PathBuf>,
     /// The shared root, which plays the role of the device's file system.
     device: PathBuf,
+    /// Removable drives mounted at the top of the device's file system, in mount order.
+    drives: Vec<Drive>,
 }
 
 impl Vfs {
@@ -143,7 +167,70 @@ impl Vfs {
             package_mods,
             saves: None,
             device,
+            drives: Vec::new(),
         }
+    }
+
+    /// Mounts a removable drive at the top of the device's file system.
+    ///
+    /// The guest asks for it as `fs:/<name>/...` — `fs:/card0/games/sa1/level.prs`, the way the
+    /// console exposes its SD card slots. The host folder becomes that root and nothing else of
+    /// the machine: the same rules of the other layers apply (case-insensitive lookup and no
+    /// symbolic link between the drive root and the file).
+    ///
+    /// Mounting a name that is already mounted replaces its folder. `mod` and empty names are
+    /// refused: `fs:/mod/` is the installed packages, not a drive.
+    pub fn mount_drive(&mut self, name: &str, root: impl Into<PathBuf>, writable: bool) {
+        let name = name.trim_matches('/');
+        if name.is_empty()
+            || name.eq_ignore_ascii_case(MOD_DIR)
+            || name.contains(['/', '\\', ':', '\0'])
+        {
+            return;
+        }
+        let drive = Drive {
+            name: name.to_string(),
+            root: root.into(),
+            writable,
+        };
+        match self
+            .drives
+            .iter_mut()
+            .find(|existing| existing.name.eq_ignore_ascii_case(name))
+        {
+            Some(existing) => *existing = drive,
+            None => self.drives.push(drive),
+        }
+    }
+
+    /// Removes the drive mounted under `name`, if any. The guest path falls back to the device.
+    pub fn unmount_drive(&mut self, name: &str) {
+        let name = name.trim_matches('/');
+        self.drives
+            .retain(|drive| !drive.name.eq_ignore_ascii_case(name));
+    }
+
+    /// The mounted drives, in mount order.
+    pub fn drives(&self) -> &[Drive] {
+        &self.drives
+    }
+
+    /// The mounted drive a guest path belongs to.
+    ///
+    /// `fs:/card0/games/sa1/x` and `fs:/card0/` belong to a mounted `card0`; a relative path and
+    /// `fs:/~/...` are the module's folder and never belong to a drive. Without a drive mounted
+    /// the path is not the drive's: it resolves in the device layer, as it always did.
+    pub fn drive_for(&self, guest_path: &str) -> Option<&Drive> {
+        let path = self.virtual_path(guest_path, true)?;
+        self.mounted(&path)
+    }
+
+    /// The drive a virtual path lands in, when its first component names one.
+    fn mounted(&self, path: &[String]) -> Option<&Drive> {
+        let first = path.first()?;
+        self.drives
+            .iter()
+            .find(|drive| drive.name.eq_ignore_ascii_case(first))
     }
 
     /// Sets the save store, which receives what the games write under `/mod/`.
@@ -237,14 +324,21 @@ impl Vfs {
     }
 
     /// The writable layer of a virtual path: its root and the path inside it.
-    fn upper(&self, path: &[String]) -> (PathBuf, PathBuf) {
+    ///
+    /// A mounted drive replaces the device folder of the same name. `None` only when the path is
+    /// empty, which the callers already refuse.
+    fn upper(&self, path: &[String]) -> Option<(PathBuf, PathBuf)> {
         match path.first() {
             Some(first) if first.eq_ignore_ascii_case(MOD_DIR) => {
                 let root = self.saves_dir();
                 let inside = join_components(&root, &path[1..]);
-                (root, inside)
+                Some((root, inside))
             }
-            _ => (self.device.clone(), join_components(&self.device, path)),
+            Some(_) => match self.mounted(path) {
+                Some(drive) => Some((drive.root.clone(), join_components(&drive.root, &path[1..]))),
+                None => Some((self.device.clone(), join_components(&self.device, path))),
+            },
+            None => Some((self.device.clone(), self.device.clone())),
         }
     }
 
@@ -264,7 +358,7 @@ impl Vfs {
 
     /// The writable path, with the case the disk already has.
     fn upper_existing(&self, path: &[String]) -> Option<PathBuf> {
-        let (root, inside) = self.upper(path);
+        let (root, inside) = self.upper(path)?;
         in_layer(&root, match_case(inside))
     }
 
@@ -288,12 +382,21 @@ impl Vfs {
         }
     }
 
+    /// Whether a write is refused by a read-only mounted drive.
+    fn read_only_drive(&self, path: &[String]) -> bool {
+        self.mounted(path).is_some_and(|drive| !drive.writable)
+    }
+
     /// Where to open a path, and where to copy from before writing.
     ///
     /// See [`OpenIntent`]. Every write lands in the writable layer; a package resource opened for
-    /// writing is copied first, and later writes already find it there.
+    /// writing is copied first, and later writes already find it there. A read-only drive refuses
+    /// what is not a plain read.
     pub fn open_target(&self, guest_path: &str, intent: OpenIntent) -> Option<OpenTarget> {
         let resolved_path = self.virtual_path(guest_path, false)?;
+        if !matches!(intent, OpenIntent::Read) && self.read_only_drive(&resolved_path) {
+            return None;
+        }
         let writable_path = self.upper_existing(&resolved_path)?;
         let already_written = writable_path.exists();
         let from_package = || self.lower_existing(&resolved_path);
@@ -327,16 +430,24 @@ impl Vfs {
     /// would create a second folder next to `udata/` on a Linux host.
     pub fn resolve_new(&self, guest_path: &str) -> Option<PathBuf> {
         let path = self.virtual_path(guest_path, false)?;
-        let (root, inside) = self.upper(&path);
+        if self.read_only_drive(&path) {
+            return None;
+        }
+        let (root, inside) = self.upper(&path)?;
         in_layer(&root, match_case_parent(inside))
     }
 
     /// The path in the writable layer, whether it exists or not.
     ///
     /// It is for callers that will **remove**, **rename** or create and delete a directory: the
-    /// package is immutable, so only what is in the writable layer can be touched.
+    /// package is immutable, so only what is in the writable layer can be touched. A read-only
+    /// drive is not writable and gives `None`.
     pub fn writable(&self, guest_path: &str) -> Option<PathBuf> {
-        self.upper_existing(&self.virtual_path(guest_path, false)?)
+        let path = self.virtual_path(guest_path, false)?;
+        if self.read_only_drive(&path) {
+            return None;
+        }
+        self.upper_existing(&path)
     }
 
     /// The directory to list, in the package when it has it.
@@ -362,7 +473,12 @@ impl Vfs {
 
     /// Whether the host path is in the writable layer.
     pub fn is_writable_path(&self, path: &Path) -> bool {
-        path.starts_with(self.saves_dir()) || path.starts_with(&self.device)
+        path.starts_with(self.saves_dir())
+            || path.starts_with(&self.device)
+            || self
+                .drives
+                .iter()
+                .any(|drive| drive.writable && path.starts_with(&drive.root))
     }
 
     /// Whether a host path is within what this game can reach.
@@ -383,6 +499,7 @@ impl Vfs {
         roots
             .into_iter()
             .flatten()
+            .chain(self.drives.iter().map(|drive| drive.root.clone()))
             .any(|root| path.starts_with(&root) && no_symlink(&root, path))
     }
 }
@@ -857,5 +974,113 @@ mod disk_tests {
         assert_eq!(vfs.resolve("segredo"), None);
         assert_eq!(vfs.open_target("x.sav", OpenIntent::Create), None);
         assert_eq!(vfs.writable("segredo"), None);
+    }
+
+    /// A mounted drive is a host folder at the top of the device's file system: `fs:/card0/...`
+    /// is the card's own root, and the guest path does not change.
+    #[test]
+    fn a_mounted_drive_is_a_host_folder_at_fs_card0() {
+        let profile = Profile::create("drive", "mod/1");
+        let sd = profile.root.join("sd");
+        std::fs::create_dir_all(sd.join("games/sa1")).unwrap();
+        std::fs::write(sd.join("games/sa1/level.prs"), b"fase").unwrap();
+        let mut vfs = profile.vfs();
+        vfs.mount_drive("card0", &sd, true);
+
+        assert_eq!(
+            vfs.resolve("fs:/card0/games/sa1/level.prs"),
+            Some(sd.join("games/sa1/level.prs"))
+        );
+        assert_eq!(
+            vfs.drive_for("fs:/card0/games/sa1/level.prs").map(|d| d.name.as_str()),
+            Some("card0")
+        );
+        assert!(vfs.drive_for("fs:/sys/x").is_none());
+        assert!(vfs.drive_for("dados.dat").is_none());
+        // The drive name and the path are case-insensitive, like the console's.
+        if is_case_sensitive(&profile.root) {
+            assert_eq!(
+                vfs.resolve("fs:/CARD0/Games/SA1/level.prs"),
+                Some(sd.join("games/sa1/level.prs"))
+            );
+        }
+        // A new file lands in the drive, not in the device folder.
+        let target = vfs
+            .open_target("fs:/card0/games/sa1/new.sav", OpenIntent::Create)
+            .unwrap();
+        assert_eq!(target.path, sd.join("games/sa1/new.sav"));
+        assert!(vfs.is_writable_path(&target.path));
+        assert!(vfs.contains_host(&target.path));
+        assert_eq!(vfs.resolve_dir("fs:/card0/"), Some(sd.clone()));
+        // `..` is resolved in the virtual file system, never in the host: it cannot leave the
+        // drive for the folder that holds it.
+        assert_eq!(vfs.resolve("fs:/card0/../../fora.txt"), None);
+        assert_eq!(
+            vfs.resolve("fs:/card0/../fora.txt"),
+            Some(profile.device.join("fora.txt"))
+        );
+
+        // Without the mount the same guest path is the device's folder, as it always was.
+        vfs.unmount_drive("card0");
+        assert_eq!(
+            vfs.resolve("fs:/card0/games/sa1/level.prs"),
+            Some(profile.device.join("card0/games/sa1/level.prs"))
+        );
+        // And `mod` is not a drive name: `fs:/mod/` is the installed packages.
+        vfs.mount_drive("mod", &sd, true);
+        assert!(vfs.drives().is_empty());
+    }
+
+    /// A read-only drive is for reading: the write paths refuse it.
+    #[test]
+    fn a_read_only_drive_allows_reading_and_refuses_writing() {
+        let profile = Profile::create("drive_ro", "mod/1");
+        let sd = profile.root.join("sd");
+        std::fs::create_dir_all(sd.join("games/sa1")).unwrap();
+        std::fs::write(sd.join("games/sa1/level.prs"), b"fase").unwrap();
+        let mut vfs = profile.vfs();
+        vfs.mount_drive("card0", &sd, false);
+
+        assert_eq!(
+            vfs.resolve("fs:/card0/games/sa1/level.prs"),
+            Some(sd.join("games/sa1/level.prs"))
+        );
+        assert_eq!(vfs.resolve_dir("fs:/card0/"), Some(sd.clone()));
+        assert_eq!(vfs.open_target("fs:/card0/novo.sav", OpenIntent::Create), None);
+        assert_eq!(
+            vfs.open_target("fs:/card0/games/sa1/level.prs", OpenIntent::ReadWrite),
+            None
+        );
+        assert_eq!(
+            vfs.open_target("fs:/card0/games/sa1/level.prs", OpenIntent::Append),
+            None
+        );
+        assert_eq!(vfs.resolve_new("fs:/card0/novo.sav"), None);
+        assert_eq!(vfs.writable("fs:/card0/games/sa1/level.prs"), None);
+        assert!(!vfs.is_writable_path(&sd.join("games/sa1/level.prs")));
+        // The state may still reopen what it was reading from the drive.
+        assert!(vfs.contains_host(&sd.join("games/sa1/level.prs")));
+    }
+
+    /// A link inside the drive does not take the game outside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_does_not_escape_a_mounted_drive() {
+        let profile = Profile::create("drive_link", "mod/1");
+        let sd = profile.root.join("sd");
+        let outside = profile.root.join("fora");
+        std::fs::create_dir_all(&sd).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("segredo"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, sd.join("atalho")).unwrap();
+        let mut vfs = profile.vfs();
+        vfs.mount_drive("card0", &sd, true);
+
+        assert_eq!(vfs.resolve("fs:/card0/atalho/segredo"), None);
+        assert_eq!(
+            vfs.open_target("fs:/card0/atalho/novo", OpenIntent::Create),
+            None
+        );
+        assert!(!vfs.contains_host(&sd.join("atalho/segredo")));
     }
 }
