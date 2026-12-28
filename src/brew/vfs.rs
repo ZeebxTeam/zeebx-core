@@ -382,19 +382,24 @@ impl Vfs {
         }
     }
 
-    /// Whether a write is refused by a read-only mounted drive.
-    fn read_only_drive(&self, path: &[String]) -> bool {
-        self.mounted(path).is_some_and(|drive| !drive.writable)
+    /// Whether a mounted drive refuses a change at this path.
+    ///
+    /// A read-only drive refuses all of them, and **every** drive refuses its own root: `fs:/card0`
+    /// is the folder the player chose on the host, not something the game created. Without this, an
+    /// `IFILEMGR_RmDir("fs:/card0")` would delete that folder.
+    fn drive_refuses_write(&self, path: &[String]) -> bool {
+        self.mounted(path)
+            .is_some_and(|drive| !drive.writable || path.len() == 1)
     }
 
     /// Where to open a path, and where to copy from before writing.
     ///
     /// See [`OpenIntent`]. Every write lands in the writable layer; a package resource opened for
-    /// writing is copied first, and later writes already find it there. A read-only drive refuses
-    /// what is not a plain read.
+    /// writing is copied first, and later writes already find it there. A read-only drive, and the
+    /// root of any drive, refuse what is not a plain read.
     pub fn open_target(&self, guest_path: &str, intent: OpenIntent) -> Option<OpenTarget> {
         let resolved_path = self.virtual_path(guest_path, false)?;
-        if !matches!(intent, OpenIntent::Read) && self.read_only_drive(&resolved_path) {
+        if !matches!(intent, OpenIntent::Read) && self.drive_refuses_write(&resolved_path) {
             return None;
         }
         let writable_path = self.upper_existing(&resolved_path)?;
@@ -430,7 +435,7 @@ impl Vfs {
     /// would create a second folder next to `udata/` on a Linux host.
     pub fn resolve_new(&self, guest_path: &str) -> Option<PathBuf> {
         let path = self.virtual_path(guest_path, false)?;
-        if self.read_only_drive(&path) {
+        if self.drive_refuses_write(&path) {
             return None;
         }
         let (root, inside) = self.upper(&path)?;
@@ -441,10 +446,10 @@ impl Vfs {
     ///
     /// It is for callers that will **remove**, **rename** or create and delete a directory: the
     /// package is immutable, so only what is in the writable layer can be touched. A read-only
-    /// drive is not writable and gives `None`.
+    /// drive and the root of any drive are not writable and give `None`.
     pub fn writable(&self, guest_path: &str) -> Option<PathBuf> {
         let path = self.virtual_path(guest_path, false)?;
-        if self.read_only_drive(&path) {
+        if self.drive_refuses_write(&path) {
             return None;
         }
         self.upper_existing(&path)
@@ -472,13 +477,20 @@ impl Vfs {
     }
 
     /// Whether the host path is in the writable layer.
+    ///
+    /// Whoever renames asks this to choose between moving the source and copying it, so the root
+    /// of a drive answers no: moving it would take the player's folder away. The drive is looked at
+    /// before the device because its folder may be inside the device's.
     pub fn is_writable_path(&self, path: &Path) -> bool {
-        path.starts_with(self.saves_dir())
-            || path.starts_with(&self.device)
-            || self
-                .drives
-                .iter()
-                .any(|drive| drive.writable && path.starts_with(&drive.root))
+        let drive = self
+            .drives
+            .iter()
+            .filter(|drive| path.starts_with(&drive.root))
+            .max_by_key(|drive| drive.root.components().count());
+        match drive {
+            Some(drive) => drive.writable && path != drive.root,
+            None => path.starts_with(self.saves_dir()) || path.starts_with(&self.device),
+        }
     }
 
     /// Whether a host path is within what this game can reach.
@@ -1060,6 +1072,46 @@ mod disk_tests {
         assert!(!vfs.is_writable_path(&sd.join("games/sa1/level.prs")));
         // The state may still reopen what it was reading from the drive.
         assert!(vfs.contains_host(&sd.join("games/sa1/level.prs")));
+    }
+
+    /// The root of a drive is the player's folder: it can be read and listed, and what is inside
+    /// can be written, but the game does not delete, replace or move the folder itself.
+    #[test]
+    fn the_root_of_a_drive_is_not_the_games_to_change() {
+        let profile = Profile::create("drive_root", "mod/1");
+        let sd = profile.root.join("sd");
+        std::fs::create_dir_all(&sd).unwrap();
+        let mut vfs = profile.vfs();
+        vfs.mount_drive("card0", &sd, true);
+
+        for root in ["fs:/card0", "fs:/card0/", "fs:/CARD0", "fs:/card0/x/.."] {
+            assert_eq!(vfs.writable(root), None, "{root}");
+            assert_eq!(vfs.resolve_new(root), None, "{root}");
+            assert_eq!(vfs.open_target(root, OpenIntent::Create), None, "{root}");
+            // Asking whether the card is there still works.
+            assert_eq!(vfs.resolve(root), Some(sd.clone()), "{root}");
+        }
+        assert!(!vfs.is_writable_path(&sd));
+        assert_eq!(vfs.writable("fs:/card0/saves"), Some(sd.join("saves")));
+        assert_eq!(vfs.resolve_new("fs:/card0/saves"), Some(sd.join("saves")));
+        assert!(vfs.is_writable_path(&sd.join("saves")));
+
+        // Without the mount, the folder of the same name belongs to the device again.
+        vfs.unmount_drive("card0");
+        assert!(vfs.writable("fs:/card0").is_some());
+    }
+
+    /// A read-only drive stays read-only when its folder is inside the device's.
+    #[test]
+    fn a_read_only_drive_inside_the_device_is_not_writable() {
+        let profile = Profile::create("drive_nested", "mod/1");
+        let sd = profile.device.join("sd");
+        std::fs::create_dir_all(&sd).unwrap();
+        let mut vfs = profile.vfs();
+        vfs.mount_drive("card0", &sd, false);
+
+        assert!(!vfs.is_writable_path(&sd.join("x")));
+        assert!(vfs.is_writable_path(&profile.device.join("x")));
     }
 
     /// A link inside the drive does not take the game outside it.
